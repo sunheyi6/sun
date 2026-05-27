@@ -27,7 +27,7 @@ OpenCLI Browser extension for [pi](https://pi.dev) — adds 11 web browsing tool
 ## Install
 
 ```bash
-pi install git:github.com/YOUR_USERNAME/sun
+pi install git:github.com/sunheyi6/sun
 ```
 
 ## Test locally
