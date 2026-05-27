@@ -1,0 +1,9 @@
+{
+  "name": "sun",
+  "version": "1.0.0",
+  "description": "OpenCLI Browser extension for pi - web browsing tools via Chrome",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./extensions"]
+  }
+}
