@@ -229,47 +229,84 @@ export default function (pi: ExtensionAPI) {
     name: "web_search",
     label: "Web Search",
     description:
-      "Search the web using Baidu and return results. Automatically navigates to baidu.com, types the query into the search box, submits, waits for results, and extracts the page content.",
-    promptSnippet: "Search the web via Baidu and return extracted results",
+      "Search the web using Google and return results. Automatically navigates to google.com with the query, waits for results, and extracts the page content. If Google is not available, falls back to Baidu.",
+    promptSnippet: "Search the web via Google and return extracted results",
     promptGuidelines: [
-      "Use web_search to search the web. Provide a clear search query. The tool handles the entire flow: navigate → type → submit → wait → extract.",
-      "For non-Baidu search engines, compose the flow manually using web_navigate + web_get_state + web_type + web_keys + web_extract.",
+      "Use web_search to search the web. Provide a clear search query. The tool handles the entire flow: navigate → wait → extract.",
+      "For non-Google/non-Baidu search engines, compose the flow manually using web_navigate + web_get_state + web_type + web_keys + web_extract.",
     ],
     parameters: Type.Object({
       query: Type.String({ description: "Search query string (e.g., 'pi coding agent opencli browser integration')" }),
     }),
     async execute(_id, params) {
       const steps: string[] = [];
+      const query = encodeURIComponent(params.query);
 
-      // 1. Navigate to Baidu
+      // ===== 方式 1：Google 搜索（优先） =====
+      steps.push("Trying Google search...");
+      const googleUrl = `https://www.google.com/search?q=${query}&hl=zh-CN`;
+
+      try {
+        browserCmd(`open ${googleUrl}`);
+        browserCmd("wait time 3");
+
+        // 检查页面是否真的是搜索结果（Google 可能会显示 CAPTCHA 或 consent 页面）
+        const stateCheck = cleanOutput(browserCmd("state", 10_000));
+        const isBlocked = stateCheck.includes("unusual traffic") ||
+                          stateCheck.includes("CAPTCHA") ||
+                          stateCheck.includes("consent.google");
+
+        if (!isBlocked) {
+          steps.push("Google search successful, extracting results...");
+          const raw = browserCmd("extract", 60_000);
+          const json = parseJsonResult<any>(raw);
+
+          if (json?.content && json.content.length > 50) {
+            const truncated = json.next_start_char != null;
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: [
+                    `🔍 Google 搜索结果: "${params.query}"`,
+                    `📍 ${json.url}`,
+                    `📝 ${json.title || ""}`,
+                    truncated ? `\n⚠️ 内容已截断。使用 web_extract 配合 chunkStart=${json.next_start_char} 获取更多。` : "",
+                    "",
+                    json.content,
+                  ].join("\n"),
+                },
+              ],
+              details: { query: params.query, engine: "google", url: json.url, title: json.title, truncated, steps },
+            };
+          }
+        }
+
+        steps.push(`Google ${isBlocked ? "blocked (CAPTCHA/consent)" : "returned empty or short results"}, falling back to Baidu...`);
+      } catch (e: any) {
+        steps.push(`Google search failed: ${e.message || "unknown error"}, falling back to Baidu...`);
+      }
+
+      // ===== 方式 2：百度搜索（兜底） =====
       steps.push("Opening Baidu...");
       browserCmd("open https://www.baidu.com");
       browserCmd("wait time 2");
 
-      // 2. Find the search input (#kw)
-      steps.push("Locating search input...");
+      // 找到百度搜索框 (#kw)
       const inputIdx = findElementIndex("#kw");
       if (inputIdx == null) {
         return {
-          content: [{ type: "text", text: "Error: Could not find the Baidu search input (#kw). The page structure may have changed." }],
-          details: { error: "Search input not found", steps },
+          content: [{ type: "text", text: "Error: 找不到百度搜索框 (#kw)，页面结构可能已变化。请尝试手动使用 web_navigate + web_type 搜索。" }],
+          details: { error: "Baidu search input not found", steps },
         };
       }
 
-      // 3. Type the query
-      steps.push(`Typing: "${params.query}"`);
+      steps.push(`在百度搜索: "${params.query}"`);
       browserCmd(`type ${inputIdx} "${params.query.replace(/"/g, '\\"')}"`);
-
-      // 4. Submit
-      steps.push("Submitting search...");
       browserCmd("keys Enter");
-
-      // 5. Wait for results
-      steps.push("Waiting for results...");
       browserCmd("wait time 3");
 
-      // 6. Extract
-      steps.push("Extracting results...");
+      steps.push("提取百度搜索结果...");
       const raw = browserCmd("extract", 60_000);
       const json = parseJsonResult<any>(raw);
 
@@ -280,21 +317,21 @@ export default function (pi: ExtensionAPI) {
             {
               type: "text",
               text: [
-                `🔍 Search results for: "${params.query}"`,
+                `🔍 百度搜索结果: "${params.query}"`,
                 `📍 ${json.url}`,
                 `📝 ${json.title || ""}`,
-                truncated ? `\n⚠️ Content truncated. Use web_extract with chunkStart=${json.next_start_char} for more.` : "",
+                truncated ? `\n⚠️ 内容已截断。使用 web_extract 配合 chunkStart=${json.next_start_char} 获取更多。` : "",
                 "",
                 json.content,
               ].join("\n"),
             },
           ],
-          details: { query: params.query, url: json.url, title: json.title, truncated, steps },
+          details: { query: params.query, engine: "baidu", url: json.url, title: json.title, truncated, steps },
         };
       }
 
       return {
-        content: [{ type: "text", text: `Search for "${params.query}" completed.\n\n${cleanOutput(raw)}` }],
+        content: [{ type: "text", text: `搜索 "${params.query}" 完成。\n\n${cleanOutput(raw)}` }],
         details: { steps },
       };
     },
