@@ -5,11 +5,15 @@
  * displayed above the editor. Queued messages execute one by one when the
  * agent finishes each task.
  *
- * Shortcut: Alt+Q — abort current agent response and inject the latest
- * queued message immediately into the session.
+ * Shortcuts:
+ *   Alt+Q       — abort current agent response and inject the latest queued message
+ *   Alt+1~5     — delete the message at position N in the queue
+ *   Alt+D       — delete the oldest (first) queued message
+ *   Alt+Shift+D — delete the newest (last) queued message
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -29,44 +33,75 @@ interface QueuedMessage {
 let queue: QueuedMessage[] = [];
 let nextId = 1;
 let isProcessingQueue = false;
+let tuiRef: any = null;
 
 // ---- widget key ----
 const WIDGET_KEY = "sun-queue";
+const MAX_PREVIEW_LENGTH = 48; // Compact preview to simulate smaller text
+const DEL_BTN_COLUMN = 68;     // Right-align delete button at ~column 68
 
 // ---------------------------------------------------------------------------
-// Helpers
+// Widget rendering (TUI-themed, compact)
 // ---------------------------------------------------------------------------
 
-function renderQueue(): string[] {
+function buildQueueLines(theme: any): string[] {
   if (queue.length === 0) return [];
 
   const lines: string[] = [];
   const maxShow = Math.min(queue.length, 5); // Show at most 5 pending items
 
-  lines.push(`📋 命令队列 (${queue.length} 个待执行 | Alt+Q 打断注入最新)`);
+  // ---- Header: dim for "smaller" feel, with shortcut hints ----
+  const shortcuts = [
+    theme.fg("muted", "Alt+Q:注入"),
+    theme.fg("muted", "Alt+1~5:删对应"),
+  ].join("  ");
+  lines.push(theme.fg("dim", `📋 Queue (${queue.length} pending)  `) + shortcuts);
 
+  // ---- Queued items ----
   for (let i = 0; i < maxShow; i++) {
     const item = queue[i];
-    const preview = item.text.length > 60
-      ? item.text.slice(0, 57) + "..."
-      : item.text;
-    const icon = i === 0 ? "▶" : "  ";
-    lines.push(`   ${icon} ${i + 1}. ${preview}`);
+    const preview =
+      item.text.length > MAX_PREVIEW_LENGTH
+        ? item.text.slice(0, MAX_PREVIEW_LENGTH - 3) + "..."
+        : item.text;
+    const num = theme.fg("dim", `${i + 1}:`);
+    // Delete button for this message position
+    const delBtn = theme.fg("muted", `[✕${i + 1}]`);
+
+    const content = `${num}`;
+
+    // Right-align the delete button
+    const contentVisibleWidth = visibleWidth(content);
+    const padding = Math.max(2, DEL_BTN_COLUMN - contentVisibleWidth);
+    lines.push(content + " ".repeat(padding) + delBtn);
   }
 
   if (queue.length > maxShow) {
-    lines.push(`   ... 还有 ${queue.length - maxShow} 个`);
+    const remaining = queue.length - maxShow;
+    lines.push(`   ${theme.fg("dim", `... and ${remaining} more`)}`);
   }
 
   return lines;
 }
 
-function updateWidget(ctx: { ui: { setWidget: (key: string, lines: string[]) => void } }) {
-  const lines = renderQueue();
-  ctx.ui.setWidget(WIDGET_KEY, lines.length > 0 ? lines : []);
-  if (lines.length === 0) {
-    ctx.ui.setWidget(WIDGET_KEY, undefined as any);
-  }
+// ---------------------------------------------------------------------------
+// Queue operations
+// ---------------------------------------------------------------------------
+
+/** Delete the message at the given 1-based position. Returns false if out of range. */
+function deleteAtIndex(ctx: any, index: number): boolean {
+  if (index < 1 || index > queue.length) return false;
+  const removed = queue.splice(index - 1, 1)[0];
+  ctx.ui.notify(`🗑 已删除第${index}位: "${removed.text.slice(0, 30)}..."`, "info");
+  return true;
+}
+
+function deleteOldest(ctx: any): boolean {
+  return deleteAtIndex(ctx, 1);
+}
+
+function deleteNewest(ctx: any): boolean {
+  return deleteAtIndex(ctx, queue.length);
 }
 
 async function processQueue(pi: ExtensionAPI) {
@@ -75,18 +110,15 @@ async function processQueue(pi: ExtensionAPI) {
 
   isProcessingQueue = true;
   const item = queue.shift()!;
-  updateWidgetIdle();
 
-  // Small delay so the UI updates before sending
+  // Small delay so the UI picks up the updated queue before sending
   await new Promise((r) => setTimeout(r, 100));
 
   if (item.images && item.images.length > 0) {
-    pi.sendUserMessage(
-      [
-        { type: "text" as const, text: item.text },
-        ...item.images,
-      ],
-    );
+    pi.sendUserMessage([
+      { type: "text" as const, text: item.text },
+      ...item.images,
+    ]);
   } else {
     pi.sendUserMessage(item.text);
   }
@@ -94,18 +126,30 @@ async function processQueue(pi: ExtensionAPI) {
   isProcessingQueue = false;
 }
 
-function updateWidgetIdle() {
-  const lines = renderQueue();
-  // We need a way to update the widget from outside an event handler.
-  // This is called from processQueue which is called from agent_end.
-  // We'll update in the event handler directly.
-}
-
 // ---------------------------------------------------------------------------
-// Extension
+// Extension entry point
 // ---------------------------------------------------------------------------
 
 export default function (pi: ExtensionAPI) {
+  // ---- Set up themed widget on session start ----
+  pi.on("session_start", async (_event, ctx) => {
+    queue = [];
+    nextId = 1;
+    isProcessingQueue = false;
+
+    // Use the theme-aware widget form: render function accesses current queue state
+    ctx.ui.setWidget(WIDGET_KEY, (tui, theme) => {
+      tuiRef = tui;
+      return {
+        render: () => {
+          if (queue.length === 0) return [];
+          return buildQueueLines(theme);
+        },
+        invalidate: () => {},
+      };
+    });
+  });
+
   // ---- Intercept input when agent is busy ----
   pi.on("input", async (event, ctx) => {
     if (ctx.isIdle()) return { action: "continue" as const }; // Normal flow
@@ -119,20 +163,20 @@ export default function (pi: ExtensionAPI) {
     };
     queue.push(item);
 
-    updateWidget(ctx);
     ctx.ui.notify(`📋 已加入队列 (第 ${queue.length} 位)`, "info");
+    tuiRef?.requestRender();
 
     return { action: "handled" as const };
   });
 
   // ---- Process queue when agent finishes ----
   pi.on("agent_end", async (_event, ctx) => {
-    updateWidget(ctx);
+    tuiRef?.requestRender();
     await processQueue(pi);
-    updateWidget(ctx);
+    tuiRef?.requestRender();
   });
 
-  // ---- Shortcut: abort + inject latest ----
+  // ---- Shortcut: Alt+Q — abort + inject latest ----
   pi.registerShortcut("alt+q", {
     description: "打断当前回复，注入队列最新消息",
     handler: async (ctx) => {
@@ -149,7 +193,7 @@ export default function (pi: ExtensionAPI) {
 
       // Clear the queue
       queue = [];
-      updateWidget(ctx);
+      tuiRef?.requestRender();
 
       ctx.ui.notify(`⚡ 已打断，注入: "${latest.text.slice(0, 40)}..."`, "info");
 
@@ -157,23 +201,51 @@ export default function (pi: ExtensionAPI) {
       await new Promise((r) => setTimeout(r, 200));
 
       if (latest.images && latest.images.length > 0) {
-        pi.sendUserMessage(
-          [
-            { type: "text" as const, text: latest.text },
-            ...latest.images,
-          ],
-        );
+        pi.sendUserMessage([
+          { type: "text" as const, text: latest.text },
+          ...latest.images,
+        ]);
       } else {
         pi.sendUserMessage(latest.text);
       }
     },
   });
 
-  // ---- Clear widget on startup ----
-  pi.on("session_start", async (_event, ctx) => {
-    queue = [];
-    nextId = 1;
-    isProcessingQueue = false;
-    ctx.ui.setWidget(WIDGET_KEY, undefined as any);
+  // ---- Shortcut: Alt+N (1~5) — delete message at position N ----
+  for (let n = 1; n <= 5; n++) {
+    pi.registerShortcut(`alt+${n}`, {
+      description: `删除队列第${n}条消息`,
+      handler: async (ctx) => {
+        if (deleteAtIndex(ctx, n)) {
+          tuiRef?.requestRender();
+        } else {
+          ctx.ui.notify(`队列中没有第${n}条消息`, "warning");
+        }
+      },
+    });
+  }
+
+  // ---- Shortcut: Alt+D — delete the oldest queued message ----
+  pi.registerShortcut("alt+d", {
+    description: "删除队列中最旧（最靠前）的消息",
+    handler: async (ctx) => {
+      if (deleteOldest(ctx)) {
+        tuiRef?.requestRender();
+      } else {
+        ctx.ui.notify("队列为空，没有可删除的消息", "warning");
+      }
+    },
+  });
+
+  // ---- Shortcut: Alt+Shift+D — delete the newest queued message ----
+  pi.registerShortcut("alt+shift+d", {
+    description: "删除队列中最新加入（最靠后）的消息",
+    handler: async (ctx) => {
+      if (deleteNewest(ctx)) {
+        tuiRef?.requestRender();
+      } else {
+        ctx.ui.notify("队列为空，没有可删除的消息", "warning");
+      }
+    },
   });
 }
